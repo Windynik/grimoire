@@ -464,3 +464,17 @@ def test_a_tie_between_scopes_takes_the_fewest_colors(playbook, rules, color):
     backbones = find_backbones(cards, graph, rules["modern"], playbook)
     assert backbones[0].hooks == ("death",)
     assert backbones[0].colors == frozenset(color)
+
+
+def test_find_backbones_can_keep_to_wished_hooks(playbook, rules):
+    recs = [creature(f"Sac Outlet {i}", i, SAC) for i in range(5)]
+    recs += [creature(f"Death Payoff {i}", 10 + i, DEATH_PAYOFF) for i in range(9)]
+    recs += [creature(f"Aura {i}", 40 + i, AURA, colors=("W",)) for i in range(5)]
+    recs += [creature(f"Aura Payoff {i}", 60 + i, AURA_PAYOFF, colors=("W",)) for i in range(5)]
+    cards = hydrate(*make_pool(recs, [4] * len(recs)), rules["modern"])
+    tag_cards(cards, playbook)
+    graph = build_graph(cards, playbook)
+    every = find_backbones(cards, graph, rules["modern"], playbook)
+    assert every and "death" in every[0].hooks
+    kept = find_backbones(cards, graph, rules["modern"], playbook, hooks={"voltron"})
+    assert kept and all("voltron" in b.hooks for b in kept), [b.hooks for b in kept]

@@ -31,7 +31,7 @@ from backend.forge.events import (
 from backend.forge.export import deck_to_record
 from backend.forge.graph import (
     Backbone, Edge, SynergyGraph, build_graph, commander_candidates, find_backbones,
-    wish_backbone,
+    hook_label, wish_backbone,
 )
 from backend.forge.llm import (
     ForgeModel, backbone_prompt, borderline_prompt, explanation_prompt, reasons_prompt,
@@ -725,6 +725,20 @@ class ForgeSession:
             else:
                 misfit = self._misfit(fmt, cards)
                 self._thought(misfit)
+        elif self._wish.plans:
+            found = await asyncio.to_thread(
+                find_backbones, cards, graph, fmt, self.playbook, commander_id=commander_id,
+                colors=colors, limit=1, hooks=self._wish.plans)
+            labels = " and ".join(sorted(hook_label(h, self.playbook) for h in self._wish.plans))
+            if found:
+                wished = found[0]
+                backbones = [wished] + [b for b in backbones
+                                        if b.id != wished.id][:MAX_BACKBONES - 1]
+                self._thought("Your wish asks for %s, so the %s plan comes first (%d core cards)."
+                              % (labels, wished.name, len(wished.members)),
+                              tuple(wished.members[:OPTION_CARDS]))
+            else:
+                self._thought("No %s plan fits your cards, so the engine picks the plan." % labels)
         self._candidates = [{"id": b.id, "name": b.name, "hooks": list(b.hooks),
                              "members": len(b.members), "score": round(b.score, 4),
                              "from_wish": b is wished} for b in backbones]
@@ -747,7 +761,7 @@ class ForgeSession:
         self._stage(1, 0.5)
         ranked, plans, close_call, model_question = await self._judge(fmt, backbones)
         if wished is not None:
-            # The owner named the type, so the model ranks the other plans only.
+            # The owner named the type or the plan, so the model ranks the other plans only.
             ranked = [wished] + [b for b in ranked if b is not wished]
         theses = {b.id: plans.get(b.id, {}).get("thesis")
                   or template_thesis(b, self._commander(b), self.playbook) for b in ranked}
@@ -770,7 +784,7 @@ class ForgeSession:
 
         self._stage(3, 0.0)
         required = wish_names(p.wish, cards)
-        if bone is wished:
+        if bone is wished and self._wish_tribes:
             # The owner named the type: every owned card of it that fits the plan goes in.
             required |= {card.name for card in cards
                          if card.owned > 0 and not card.is_land and card.id != bone.commander_id

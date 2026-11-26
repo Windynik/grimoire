@@ -396,7 +396,8 @@ def _scopes(cards: List[OwnedCard], fmt: FormatRules, commander_id: Optional[str
 
 def find_backbones(cards: List[OwnedCard], graph: SynergyGraph, fmt: FormatRules,
                    playbook: Playbook, commander_id: Optional[str] = None,
-                   colors: Optional[FrozenSet[str]] = None, limit: int = 5) -> List[Backbone]:
+                   colors: Optional[FrozenSet[str]] = None, limit: int = 5,
+                   hooks: Optional[Collection[str]] = None) -> List[Backbone]:
     """Find the strongest deck plans in the owned pool.
 
     Args:
@@ -408,6 +409,9 @@ def find_backbones(cards: List[OwnedCard], graph: SynergyGraph, fmt: FormatRules
         colors: Use only this color set. In commander formats, use only
             commanders whose color identity fits inside it.
         limit: Largest number of backbones to return.
+        hooks: Keep only plans with one of these hooks (the hooks a wish
+            names). The filter comes before the GROUPS_PER_SCOPE cut, so a
+            weaker wished plan is not cut.
 
     Returns:
         The best GROUPS_PER_SCOPE groups of each scope, then the best `limit`
@@ -435,13 +439,14 @@ def find_backbones(cards: List[OwnedCard], graph: SynergyGraph, fmt: FormatRules
             cache[key] = _scored_groups(by_hook, scope, commander if in_groups else None,
                                         graph, fmt)
         options = []
-        for hooks, core, score in cache[key]:
-            score *= commander_bonus(commander, hooks)
-            if score > 0:
-                options.append((-score, _backbone_id(hooks, scope, commander), hooks, core, score))
+        for group_hooks, core, score in cache[key]:
+            score *= commander_bonus(commander, group_hooks)
+            if score > 0 and (not hooks or set(group_hooks) & set(hooks)):
+                options.append((-score, _backbone_id(group_hooks, scope, commander), group_hooks,
+                                core, score))
         options.sort(key=lambda option: option[:2])
-        for _, _, hooks, core, score in options[:GROUPS_PER_SCOPE]:
-            candidates.append(_backbone(hooks, core, scope, commander, score, playbook))
+        for _, _, group_hooks, core, score in options[:GROUPS_PER_SCOPE]:
+            candidates.append(_backbone(group_hooks, core, scope, commander, score, playbook))
     # A wider scope that adds nothing only ties a narrower one. On a tie the
     # fewest colors win, so a tie never adds a color the plan does not use.
     candidates.sort(key=lambda b: (-b.score, len(b.colors), b.id))

@@ -1252,6 +1252,32 @@ def test_wish_intent_reads_plan_role_style_and_mythic_words():
 
 
 @pytest.mark.asyncio
+async def test_a_wished_plan_word_puts_that_plan_first(tmp_path):
+    session, store = await start(tmp_path, pool=two_plan_pool(extra_death=4), ask_mode="never",
+                                 wish="a lifegain deck")
+    events = await collect(session)
+    assert events[-1]["type"] == "done", events[-1]
+    assert "lifegain" in saved(store, events)["backbone"]["hooks"]
+    run = audit(tmp_path, session)
+    assert run["chosen"]["from_wish"] is True
+    assert run["wish"]["plans"] == ["lifegain"]
+    thoughts = [e["text"] for e in of_type(events, "thought")]
+    assert any(t.startswith("Your wish asks for Lifegain, so the Blink & Lifegain plan")
+               for t in thoughts), thoughts
+
+
+@pytest.mark.asyncio
+async def test_a_wished_plan_with_no_cards_says_so(tmp_path):
+    session, store = await start(tmp_path, pool=two_plan_pool(extra_death=4), ask_mode="never",
+                                 wish="an artifacts deck")
+    events = await collect(session)
+    assert events[-1]["type"] == "done", events[-1]
+    assert saved(store, events)["backbone"]["hooks"] == ["death"]
+    thoughts = [e["text"] for e in of_type(events, "thought")]
+    assert any(t.startswith("No Artifacts plan fits your cards") for t in thoughts), thoughts
+
+
+@pytest.mark.asyncio
 async def test_the_audit_keeps_a_ranking_of_card_objects(tmp_path):
     """qwen3.5:9b once ranked cards, not plans, as objects. The audit shows what it wrote."""
     backbone = {"ranking": [{"candidate_id": "Trystan, Callous Cultivator", "reasoning": "x"},
