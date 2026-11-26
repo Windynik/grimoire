@@ -1312,3 +1312,36 @@ async def test_the_audit_keeps_a_ranking_of_card_objects(tmp_path):
     run = audit(tmp_path, session)
     assert run["model_ranking"] == ["Trystan, Callous Cultivator", "Sac Outlet 0", '{"rank": 1}']
     assert run["chosen"]["ranked_by"] == "engine"
+
+
+AURA = "Enchant creature\nEnchanted creature gets +2/+2."
+AURA_PAYOFF = "Whenever you cast an Aura spell, draw a card."
+
+
+def aura_pool():
+    """A strong white Aura plan with no creatures, and a black Aristocrats plan of creatures."""
+    collection, index = two_plan_pool()
+    recs = [make_record(f"Aura {i}", type_line="Enchantment — Aura", oracle_text=AURA,
+                        color_identity=("W",), mana_cost="{W}", cmc=1, rank=100)
+            for i in range(8)]
+    recs += [make_record(f"Aura Payoff {i}", type_line="Enchantment", oracle_text=AURA_PAYOFF,
+                         color_identity=("W",), mana_cost="{1}{W}", cmc=2, rank=100)
+             for i in range(8)]
+    more_collection, more_index = make_pool(recs, [4] * len(recs))
+    keep = [row for row in collection if not row["name"].startswith("Life")]
+    return keep + more_collection, dict(index, **more_index)
+
+
+@pytest.mark.asyncio
+async def test_a_creature_wish_puts_the_plan_with_most_creatures_first(tmp_path):
+    plain, plain_store = await start(tmp_path / "a", pool=aura_pool(), ask_mode="never")
+    plain_hooks = saved(plain_store, await collect(plain))["backbone"]["hooks"]
+    assert "death" not in plain_hooks  # the Aura plan scores higher
+    session, store = await start(tmp_path / "b", pool=aura_pool(), ask_mode="never",
+                                 wish="nice creatures please")
+    events = await collect(session)
+    assert saved(store, events)["backbone"]["hooks"] == ["death"]
+    assert audit(tmp_path / "b", session)["chosen"]["from_wish"] is True
+    thoughts = [e["text"] for e in of_type(events, "thought")]
+    assert any(t.startswith("Your wish asks for creatures, so the Aristocrats plan comes first")
+               for t in thoughts), thoughts

@@ -21,7 +21,7 @@ from backend.decks.changelog import record_event
 from backend.decks.store import DeckStore
 from backend.forge.audit import compact_events, runs_dir, save_run
 from backend.forge.builder import (
-    QUOTA_NOUNS, BuildPlan, BuiltDeck, build_deck, wish_quotas,
+    QUOTA_NOUNS, BuildPlan, BuiltDeck, build_deck, copies_for, wish_quotas,
 )
 from backend.forge.cards import COLORS, OwnedCard, fits_colors, hydrate
 from backend.forge.eta import EtaEstimator, estimate_output_tokens, prompt_tokens
@@ -408,6 +408,14 @@ def find_bone(ref, backbones: List[Backbone]) -> Optional[Backbone]:
     return named[0] if len(named) == 1 else None
 
 
+def creature_share(bone: Backbone, graph: SynergyGraph, fmt: FormatRules) -> float:
+    """Return the share of the core's copies (see copies_for) that are creatures."""
+    cards = [graph.cards[i] for i in bone.members if i in graph.cards]
+    copies = sum(copies_for(card, fmt) for card in cards)
+    creatures = sum(copies_for(card, fmt) for card in cards if "Creature" in card.types)
+    return creatures / copies if copies else 0.0
+
+
 def rank_by(backbones: List[Backbone], ranking) -> List[Backbone]:
     """Order backbones by the model ranking (see find_bone). Unknown items are ignored;
     the rest keep engine order."""
@@ -746,6 +754,14 @@ class ForgeSession:
                               tuple(wished.members[:OPTION_CARDS]))
             else:
                 self._thought("No %s plan fits your cards, so the engine picks the plan." % labels)
+        elif self._wish.creatures and len(backbones) > 1:
+            shares = {b.id: creature_share(b, graph, fmt) for b in backbones}
+            wished = max(backbones, key=lambda b: (shares[b.id], b.score))
+            backbones = [wished] + [b for b in backbones if b is not wished]
+            self._thought("Your wish asks for creatures, so the %s plan comes first: %d%% of "
+                          "its core copies are creatures." % (wished.name,
+                                                              round(100 * shares[wished.id])),
+                          tuple(wished.members[:OPTION_CARDS]))
         self._candidates = [{"id": b.id, "name": b.name, "hooks": list(b.hooks),
                              "members": len(b.members), "score": round(b.score, 4),
                              "from_wish": b is wished} for b in backbones]
