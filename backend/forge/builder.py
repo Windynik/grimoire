@@ -28,6 +28,15 @@ PASSES = 3  # placement passes to settle the land target on the placed cards
 LEGAL = ("legal", "restricted")
 SHORTFALL = "Only {k} playable nonland cards fit; filled the rest with basic lands."
 NO_ROOM = "Couldn't fit {name}: no room left in the deck."
+# A wished role or creatures get the playstyle quota plus WISH_EXTRA cards, and
+# at least WISH_FLOOR (WISH_CREATURE_FLOOR for creatures). Each is per 60 cards.
+WISH_EXTRA = 3
+WISH_FLOOR = 6
+WISH_CREATURE_FLOOR = 18
+WISH_SHORT = "Your wish asks for {want} {noun} cards; only {have} fit."
+QUOTA_NOUNS = {"ramp": "ramp", "draw": "card draw", "removal": "removal",
+               "counterspell": "counterspell", "boardwipe": "board wipe", "tutor": "tutor",
+               "creatures": "creature"}
 _FETCH = re.compile(r"search your library for ([^.]*)", re.IGNORECASE)
 _BASIC_LAND = re.compile(r"\bbasic lands?\b", re.IGNORECASE)
 _BASIC_TYPE = re.compile(r"\b(Plains|Island|Swamp|Mountain|Forest)s?\b", re.IGNORECASE)
@@ -53,6 +62,10 @@ class BuildPlan:
     prefer: Set[str] = field(default_factory=set)
     required: Set[str] = field(default_factory=set)
     commander: Optional[OwnedCard] = None
+    # Roles the wish asks for, in its order ("ramp"), and a wish for creatures.
+    # Each raises its quota (see wish_quotas).
+    roles: Tuple[str, ...] = ()
+    creatures: bool = False
 
 
 @dataclass
@@ -166,6 +179,25 @@ def quota_keys(card: OwnedCard) -> Set[str]:
     if "Creature" in card.types:
         keys.add(CREATURES)
     return keys
+
+
+def wish_quotas(quotas: Dict[str, int], fmt: FormatRules, roles: Tuple[str, ...] = (),
+                creatures: bool = False) -> Dict[str, int]:
+    """Return the quotas with the wished roles and creatures raised.
+
+    The wished quotas come first, in the order of the wish, so they fill
+    first. See WISH_EXTRA, WISH_FLOOR and WISH_CREATURE_FLOOR.
+    """
+    scale = fmt.deck_size / 60.0
+    extra = int(round(WISH_EXTRA * scale))
+    wished = {}  # type: Dict[str, int]
+    for role in roles:
+        wished[role] = max(quotas.get(role, 0) + extra, int(round(WISH_FLOOR * scale)))
+    if creatures:
+        wished[CREATURES] = max(quotas.get(CREATURES, 0) + extra,
+                                int(round(WISH_CREATURE_FLOOR * scale)))
+    wished.update((key, count) for key, count in quotas.items() if key not in wished)
+    return wished
 
 
 def _ordered(colors) -> List[str]:
@@ -772,7 +804,8 @@ def build_deck(cards: List[OwnedCard], graph: SynergyGraph, playbook: Playbook,
     state = None  # type: Optional[_State]
     for _ in range(PASSES):
         state = _State(fmt=fmt, weights=playbook.weights, graph=graph, core=core,
-                       quotas=playbook.quotas(fmt, plan.playstyle), curve=curve,
+                       quotas=wish_quotas(playbook.quotas(fmt, plan.playstyle), fmt,
+                                          plan.roles, plan.creatures), curve=curve,
                        splash=splash, prefer={n.strip().lower() for n in plan.prefer},
                        slots=max(0, fmt.deck_size - target - reserved), synergy=synergy,
                        plurals=dict(playbook.tribal_plurals or {}))
@@ -790,6 +823,10 @@ def build_deck(cards: List[OwnedCard], graph: SynergyGraph, playbook: Playbook,
         warnings.append(SHORTFALL.format(k=state.filled))
     warnings += [NO_ROOM.format(name=c.name) for c in required_nonland
                  if not state.counts.get(c.id)]
+    for key in list(plan.roles) + ([CREATURES] if plan.creatures else []):
+        if state.have.get(key, 0) < state.quotas[key]:
+            warnings.append(WISH_SHORT.format(want=state.quotas[key], have=state.have.get(key, 0),
+                                              noun=QUOTA_NOUNS.get(key, key)))
     placed = [(p.card, p.count) for p in state.picks]
     demand = _pip_demand(placed + ([(commander, 1)] if commander else []), colors)
     land_slots = fmt.deck_size - reserved - state.filled

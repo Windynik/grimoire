@@ -20,7 +20,9 @@ from backend.core.ollama_client import CallStats, OllamaClient
 from backend.decks.changelog import record_event
 from backend.decks.store import DeckStore
 from backend.forge.audit import compact_events, runs_dir, save_run
-from backend.forge.builder import BuildPlan, BuiltDeck, build_deck
+from backend.forge.builder import (
+    QUOTA_NOUNS, BuildPlan, BuiltDeck, build_deck, wish_quotas,
+)
 from backend.forge.cards import COLORS, OwnedCard, fits_colors, hydrate
 from backend.forge.eta import EtaEstimator, estimate_output_tokens, prompt_tokens
 from backend.forge.events import (
@@ -341,6 +343,11 @@ def wish_intent(wish: str) -> WishIntent:
     return WishIntent(plans=plans, roles=tuple(role for _, role in roles),
                       playstyle=styles[0][1] if styles else None,
                       creatures=_first(CREATURE_PATTERN, text) is not None, mythics=mythics)
+
+
+def _listed(items: List[str]) -> str:
+    """Return "a", "a and b" or "a, b and c"."""
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def color_names(colors: FrozenSet[str]) -> str:
@@ -781,6 +788,7 @@ class ForgeSession:
                            commander.name if commander is not None else None, fmt.name)
         self._thought("Building %s. %s" % (name, thesis),
                       (commander.id,) if commander is not None else ())
+        self._quota_thought(fmt, playstyle)
 
         self._stage(3, 0.0)
         required = wish_names(p.wish, cards)
@@ -793,7 +801,8 @@ class ForgeSession:
                          and fits_colors(card, bone.colors, fmt)}
         deck = await self._build(fmt, BuildPlan(backbone=bone, playstyle=playstyle,
                                                 prefer=prefer, required=required,
-                                                commander=commander))
+                                                commander=commander, roles=self._wish.roles,
+                                                creatures=self._wish.creatures))
         self._stage(4, 0.0)
         # The model named its key interactions before the build. Keep only
         # those whose cards all made the deck.
@@ -820,6 +829,18 @@ class ForgeSession:
         self._deck_id = deck_id
         self._stage(4, 1.0, final=True)
         self._finish("done", deck_id=deck_id)
+
+    def _quota_thought(self, fmt: FormatRules, playstyle: str) -> None:
+        """Say which quotas the wish raises, and to how many cards."""
+        keys = list(self._wish.roles) + (["creatures"] if self._wish.creatures else [])
+        if not keys:
+            return
+        quotas = wish_quotas(self.playbook.quotas(fmt, playstyle), fmt, self._wish.roles,
+                             self._wish.creatures)
+        asked = [QUOTA_NOUNS.get(k, k) if k != "creatures" else "creatures" for k in keys]
+        counts = ["%d %s cards" % (quotas[k], QUOTA_NOUNS.get(k, k)) for k in keys]
+        self._thought("Your wish asks for %s, so the deck aims for %s."
+                      % (_listed(asked), _listed(counts)))
 
     def _commander(self, bone: Backbone) -> Optional[OwnedCard]:
         return self.graph.cards.get(bone.commander_id) if bone.commander_id else None

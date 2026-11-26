@@ -709,3 +709,45 @@ def test_synergy_reasons_spread_over_the_core_cards(playbook):
                             plurals={}, named={})
     partners = [_synergy_reason(cards[f"Payoff {i}"], state).split(":")[0] for i in range(3)]
     assert partners == ["Works with Sac Outlet 0", "Works with Sac Outlet 1", "Works with Sac Outlet 0"]
+
+
+# ---- wished roles and creatures --------------------------------------------
+
+RAMP = "{T}: Add {G}."
+
+
+def role_count(deck, role):
+    return sum(e.count for e in deck.nonland_entries() if role in e.card.roles)
+
+
+def creature_count(deck):
+    return sum(e.count for e in deck.nonland_entries() if "Creature" in e.card.types)
+
+
+def test_a_wished_role_raises_its_quota(playbook):
+    recs = gw_records(bears=30)
+    recs += [creature(f"Dork {i}", 500 + i, RAMP, rank=30000) for i in range(8)]
+    cards = tagged(playbook, "modern", recs)
+    bone = backbone(cards, CORE_NAMES, "GW")
+    plain = build(playbook, "modern", cards, bone)
+    wished = build(playbook, "modern", cards, bone, roles=("ramp",))
+    assert role_count(plain, "ramp") < 6 <= role_count(wished, "ramp")
+    assert not any("ramp" in w for w in wished.warnings), wished.warnings
+
+
+def test_a_wished_role_the_pool_cannot_fill_warns(playbook):
+    recs = gw_records(bears=30) + [creature(f"Dork {i}", 500 + i, RAMP) for i in range(2)]
+    cards = tagged(playbook, "modern", recs)
+    deck = build(playbook, "modern", cards, backbone(cards, CORE_NAMES, "GW"), roles=("ramp",))
+    assert "Your wish asks for 6 ramp cards; only 2 fit." in deck.warnings, deck.warnings
+
+
+def test_a_creature_wish_raises_the_creature_quota(playbook):
+    recs = [creature(f"Grunt {i}", 400 + i, colors=("R",), rank=20000) for i in range(10)]
+    recs += [spell(f"Shiny Charm {i}", "You gain 3 life.", colors=("R",),
+                   type_line="Enchantment", rank=10) for i in range(15)]
+    cards = tagged(playbook, "modern", recs, [4] * len(recs))
+    bone = backbone(cards, set(), "R")
+    plain = build(playbook, "modern", cards, bone, playstyle="control")
+    wished = build(playbook, "modern", cards, bone, playstyle="control", creatures=True)
+    assert creature_count(plain) < 18 <= creature_count(wished)
