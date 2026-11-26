@@ -812,6 +812,8 @@ class ForgeSession:
 
         self._stage(3, 0.0)
         required = wish_names(p.wish, cards)
+        mythics, mythic_note = self._mythics(bone, fmt)
+        required |= {card.name for card in mythics}
         if bone is wished and self._wish_tribes:
             # The owner named the type: every owned card of it that fits the plan goes in.
             required |= {card.name for card in cards
@@ -829,6 +831,8 @@ class ForgeSession:
         placed = deck.names()
         interactions = [found for found in interactions
                         if all(name.lower() in placed for name in found["cards"])]
+        if mythic_note is not None:
+            deck.warnings.insert(0, mythic_note)
         if misfit is not None:
             deck.warnings.insert(0, misfit)
         self._status("Checking the deck.")
@@ -861,6 +865,44 @@ class ForgeSession:
         counts = ["%d %s cards" % (quotas[k], QUOTA_NOUNS.get(k, k)) for k in keys]
         self._thought("Your wish asks for %s, so the deck aims for %s."
                       % (_listed(asked), _listed(counts)))
+
+    def _mythics(self, bone: Backbone, fmt: FormatRules) -> Tuple[List[OwnedCard], Optional[str]]:
+        """Return the mythic cards a wish for mythics adds, and a warning when too few fit.
+
+        The candidates are owned nonland mythic cards inside the plan colors.
+        Plan members come first, then the most synergy into the plan, then
+        quality. A mythic commander counts as one.
+        """
+        wanted = self._wish.mythics
+        commander = self._commander(bone)
+        if commander is not None and commander.rarity == "mythic":
+            wanted -= 1
+        if wanted <= 0:
+            return [], None
+        members = set(bone.members)
+        pool = [card for card in self._cards
+                if card.owned > 0 and not card.is_land and card.rarity == "mythic"
+                and card.id != bone.commander_id and fits_colors(card, bone.colors, fmt)]
+        pool.sort(key=lambda c: (c.id not in members, -self.graph.weight_into(c.id, members),
+                                 -c.quality, c.name))
+        picked = pool[:wanted]
+        asked = self._wish.mythics
+        plural = "" if asked == 1 else "s"
+        if picked:
+            self._thought("Your wish asks for at least %d mythic card%s, so the deck takes %s."
+                          % (asked, plural, _listed([c.name for c in picked])),
+                          tuple(c.id for c in picked))
+        if len(picked) == wanted:
+            return picked, None
+        if not picked:
+            note = ("Your wish asks for %d mythic card%s, but you own no mythic card that fits "
+                    "this deck." % (asked, plural))
+        else:
+            note = ("Your wish asks for %d mythic cards, but only %d owned mythic card%s fit%s "
+                    "this deck." % (asked, len(picked), "" if len(picked) == 1 else "s",
+                                    "s" if len(picked) == 1 else ""))
+        self._thought(note)
+        return picked, note
 
     def _commander(self, bone: Backbone) -> Optional[OwnedCard]:
         return self.graph.cards.get(bone.commander_id) if bone.commander_id else None

@@ -1300,6 +1300,40 @@ async def test_a_wished_playstyle_and_role_reach_the_build(tmp_path, monkeypatch
     assert any(t.startswith("Your wish asks for ramp and creatures") for t in thoughts), thoughts
 
 
+def mythic_pool():
+    collection, index = two_plan_pool(extra_death=4)
+    queen = make_record("Night Queen", type_line="Creature — Vampire", oracle_text="Flying",
+                        color_identity=("B",), mana_cost="{3}{B}", cmc=4, rarity="mythic",
+                        rank=40000)
+    more_collection, more_index = make_pool([queen], [1])
+    return collection + more_collection, dict(index, **more_index)
+
+
+@pytest.mark.asyncio
+async def test_a_mythic_wish_puts_an_owned_mythic_in(tmp_path):
+    plain, plain_store = await start(tmp_path / "a", pool=mythic_pool(), ask_mode="never")
+    main = {e["name"] for e in saved(plain_store, await collect(plain))["sections"]["main"]}
+    assert "Night Queen" not in main  # a weak card: only the wish brings it in
+    session, store = await start(tmp_path / "b", pool=mythic_pool(), ask_mode="never",
+                                 wish="black, with 1 mythic atleast")
+    events = await collect(session)
+    main = {e["name"] for e in saved(store, events)["sections"]["main"]}
+    assert "Night Queen" in main
+    thoughts = [e["text"] for e in of_type(events, "thought")]
+    assert any("mythic" in t and "Night Queen" in t for t in thoughts), thoughts
+
+
+@pytest.mark.asyncio
+async def test_a_mythic_wish_with_no_owned_mythic_warns(tmp_path):
+    session, store = await start(tmp_path, pool=two_plan_pool(extra_death=4), ask_mode="never",
+                                 wish="a deck with a mythic")
+    events = await collect(session)
+    assert events[-1]["type"] == "done", events[-1]
+    warnings = saved(store, events)["warnings"]
+    assert "Your wish asks for 1 mythic card, but you own no mythic card that fits this deck." \
+        in warnings, warnings
+
+
 @pytest.mark.asyncio
 async def test_the_audit_keeps_a_ranking_of_card_objects(tmp_path):
     """qwen3.5:9b once ranked cards, not plans, as objects. The audit shows what it wrote."""
