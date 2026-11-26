@@ -780,7 +780,8 @@ class ForgeSession:
                         "ranked_by": self._ranked_by, "from_wish": bone is wished}
         plan_info = plans.get(bone.id, {})
         thesis = theses[bone.id]
-        playstyle = plan_info.get("playstyle") or engine_playstyle(bone, graph)
+        playstyle = (self._wish.playstyle or plan_info.get("playstyle")
+                     or engine_playstyle(bone, graph))
         interactions = plan_info.get("key_interactions", [])
         commander = self._commander(bone)
         # The theme alone repeats across decks, so the name adds the commander or the format.
@@ -788,6 +789,9 @@ class ForgeSession:
                            commander.name if commander is not None else None, fmt.name)
         self._thought("Building %s. %s" % (name, thesis),
                       (commander.id,) if commander is not None else ())
+        if self._wish.playstyle:
+            self._thought("Your wish asks for %s, so the deck plays as %s."
+                          % (self._wish.playstyle, self._wish.playstyle))
         self._quota_thought(fmt, playstyle)
 
         self._stage(3, 0.0)

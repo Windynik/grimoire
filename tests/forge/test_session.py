@@ -1278,6 +1278,29 @@ async def test_a_wished_plan_with_no_cards_says_so(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_wished_playstyle_and_role_reach_the_build(tmp_path, monkeypatch):
+    import backend.forge.session as session_module
+    plans = []
+    real_build = session_module.build_deck
+
+    def spy(cards, graph, playbook, plan, fmt):
+        plans.append(plan)
+        return real_build(cards, graph, playbook, plan, fmt)
+
+    monkeypatch.setattr(session_module, "build_deck", spy)
+    session, store = await start(tmp_path, pool=two_plan_pool(extra_death=4), ask_mode="never",
+                                 wish="an aggro deck with ramp and lots of creatures")
+    events = await collect(session)
+    assert events[-1]["type"] == "done", events[-1]
+    assert saved(store, events)["backbone"]["playstyle"] == "aggro"
+    assert plans[0].roles == ("ramp",) and plans[0].creatures is True
+    run = audit(tmp_path, session)
+    assert run["wish"]["roles"] == ["ramp"] and run["wish"]["playstyle"] == "aggro"
+    thoughts = [e["text"] for e in of_type(events, "thought")]
+    assert any(t.startswith("Your wish asks for ramp and creatures") for t in thoughts), thoughts
+
+
+@pytest.mark.asyncio
 async def test_the_audit_keeps_a_ranking_of_card_objects(tmp_path):
     """qwen3.5:9b once ranked cards, not plans, as objects. The audit shows what it wrote."""
     backbone = {"ranking": [{"candidate_id": "Trystan, Callous Cultivator", "reasoning": "x"},
