@@ -9,8 +9,8 @@ from backend.forge.cards import hydrate
 from backend.forge.graph import Backbone
 from backend.forge.llm import BACKBONE_SCHEMA, REASONS_SCHEMA, SWAP_SCHEMA
 from backend.forge.session import (
-    ENGINE_ONLY, MODEL_FAILED, ForgeManager, ForgeParams, ForgeSession, wish_colors, wish_names,
-    wish_tribes,
+    ENGINE_ONLY, MODEL_FAILED, ForgeManager, ForgeParams, ForgeSession, find_bone, wish_colors,
+    wish_names, wish_tribes,
 )
 from tests.forge.conftest import make_pool, make_record
 
@@ -1176,3 +1176,68 @@ async def test_key_interactions_name_only_cards_in_the_deck(tmp_path):
     session, store = await start(tmp_path / "b", pool=pool, client=client, ask_mode="never")
     found = saved(store, await collect(session))["backbone"]["key_interactions"]
     assert [i["cards"] for i in found] == [["Sac Outlet 0", "Death Payoff 0"]]
+
+
+# ---- the model names plans its own way -------------------------------------
+
+def bone(bone_id, name, hooks, colors, score=1.0):
+    return Backbone(id=bone_id, hooks=hooks, name=name, members=[], colors=frozenset(colors),
+                    commander_id=None, score=score)
+
+
+def test_find_bone_reads_ids_names_and_labels():
+    death = bone("death:B", "Aristocrats", ("death",), "B", 2.0)
+    life = bone("blink+lifegain:W", "Blink & Lifegain", ("blink", "lifegain"), "W")
+    wide = bone("death:BR", "Aristocrats", ("death",), "BR")
+    bones = [death, life]
+    assert find_bone("death:B", bones) is death
+    assert find_bone("Candidate blink+lifegain:W", bones) is life
+    assert find_bone("Blink & Lifegain", bones) is life
+    assert find_bone("blink & lifegain", bones) is life
+    # qwen3.5:9b labels a plan like this in plans[].candidate_id.
+    assert find_bone("W: Blink & Lifegain (hooks: blink, lifegain)", bones) is life
+    assert find_bone("Sac Outlet 0", bones) is None  # a card name is no plan
+    assert find_bone(None, bones) is None and find_bone("  ", bones) is None
+    assert find_bone("Aristocrats", [death, wide]) is None  # two plans have the name
+    assert find_bone("death:BR", [death, wide]) is wide
+    assert find_bone("Candidate death:BR: Aristocrats", [death, wide]) is wide
+    assert find_bone("Candidate death:BR", [death]) is None  # death:B is only a prefix
+    # qwen3.5:9b also writes ranking items as objects.
+    assert find_bone({"candidate_id": "death:B", "reasoning": "Strong."}, bones) is death
+    assert find_bone({"id": "Blink & Lifegain"}, bones) is life
+    assert find_bone({"candidate_id": "Sac Outlet 0"}, bones) is None
+
+
+@pytest.mark.asyncio
+async def test_a_model_ranking_by_plan_name_is_used(tmp_path):
+    """qwen3.5:9b ranks the plans by name, not by id. The engine reads the name."""
+    backbone = {"ranking": ["Blink & Lifegain", "Life Giver 0"],
+                "plans": [{"candidate_id": "W: Blink & Lifegain (hooks: blink, lifegain)",
+                           "deck_name": "Sunrise Choir", "thesis": "Gain life and grow.",
+                           "playstyle": "midrange", "key_interactions": [],
+                           "extra_edges": []}],
+                "close_call": False}
+    session, store = await start(tmp_path, pool=two_plan_pool(extra_death=4),
+                                 client=FakeClient(backbone=backbone), ask_mode="never")
+    events = await collect(session)
+    assert events[-1]["type"] == "done", events[-1]
+    record = saved(store, events)
+    assert record["name"] == "Sunrise Choir (Modern)"
+    assert "lifegain" in record["backbone"]["hooks"]
+    run = audit(tmp_path, session)
+    assert run["chosen"]["ranked_by"] == "model"
+    assert run["model_ranking"] == ["Blink & Lifegain", "Life Giver 0"]
+
+
+@pytest.mark.asyncio
+async def test_the_audit_keeps_a_ranking_of_card_objects(tmp_path):
+    """qwen3.5:9b once ranked cards, not plans, as objects. The audit shows what it wrote."""
+    backbone = {"ranking": [{"candidate_id": "Trystan, Callous Cultivator", "reasoning": "x"},
+                            {"id": "Sac Outlet 0"}, {"rank": 1}],
+                "plans": [], "close_call": False}
+    session, _ = await start(tmp_path, pool=two_plan_pool(extra_death=4),
+                             client=FakeClient(backbone=backbone), ask_mode="never")
+    await collect(session)
+    run = audit(tmp_path, session)
+    assert run["model_ranking"] == ["Trystan, Callous Cultivator", "Sac Outlet 0", '{"rank": 1}']
+    assert run["chosen"]["ranked_by"] == "engine"

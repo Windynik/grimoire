@@ -7,6 +7,7 @@ to the engine, and the engine checks every name the model returns.
 """
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -258,12 +259,54 @@ def is_close(backbones: List[Backbone]) -> bool:
     return high > 0 and abs(backbones[0].score - backbones[1].score) / high <= CLOSE_MARGIN
 
 
+def _whole(part: str, text: str) -> bool:
+    """Return True when part is in text, with no letter or digit right before or after it."""
+    return re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", text) is not None
+
+
+def _ref_text(ref) -> Optional[str]:
+    """Return the text of a model reference: a string, or the candidate_id, id or
+    name of an object ({"candidate_id": "spells:RG", "reasoning": "..."})."""
+    if isinstance(ref, dict):
+        ref = next((ref[k] for k in ("candidate_id", "id", "name") if _key(ref.get(k))), None)
+    return _key(ref)
+
+
+def find_bone(ref, backbones: List[Backbone]) -> Optional[Backbone]:
+    """Return the backbone that a model reply names, or None.
+
+    The prompt asks for candidate ids, but a small model often writes the
+    plan name ("Spellslinger"), a label ("RG: Spellslinger (hooks: spells)"),
+    or an object (see _ref_text). So the reply can name a backbone by its
+    exact id, by an id inside the text, or by a plan name that only one
+    backbone has, alone or inside the text. A card name or an unknown text
+    gives None.
+    """
+    text = _ref_text(ref)
+    if text is None or not text.strip():
+        return None
+    text = text.strip()
+    for bone in backbones:
+        if bone.id == text:
+            return bone
+    inside = [bone for bone in backbones if _whole(bone.id, text)]
+    if inside:
+        return max(inside, key=lambda bone: len(bone.id))
+    by_name = {}  # type: Dict[str, List[Backbone]]
+    for bone in backbones:
+        by_name.setdefault(bone.name.lower(), []).append(bone)
+    lowered = text.lower()
+    named = [bones[0] for name, bones in by_name.items()
+             if len(bones) == 1 and (name == lowered or _whole(name, lowered))]
+    return named[0] if len(named) == 1 else None
+
+
 def rank_by(backbones: List[Backbone], ranking) -> List[Backbone]:
-    """Order backbones by the model ranking. Unknown ids are ignored; the rest keep engine order."""
-    by_id = {bone.id: bone for bone in backbones}
+    """Order backbones by the model ranking (see find_bone). Unknown items are ignored;
+    the rest keep engine order."""
     order = []  # type: List[Backbone]
-    for bone_id in _list(ranking):
-        bone = by_id.get(_key(bone_id))
+    for item in _list(ranking):
+        bone = find_bone(item, backbones)
         if bone is not None and bone not in order:
             order.append(bone)
     return order + [bone for bone in backbones if bone not in order]
@@ -302,6 +345,7 @@ class ForgeSession:
         self._candidates = []  # type: List[dict]
         self._chosen = None  # type: Optional[dict]
         self._ranked_by = "engine"
+        self._model_ranking = []  # type: List[str]
         self._deck_id = None  # type: Optional[str]
 
     # Events
@@ -348,6 +392,7 @@ class ForgeSession:
             "wish_tribes": sorted(self._wish_tribes),
             "model": self.model.model if self.model is not None else None,
             "model_calls": list(self.model_calls),
+            "model_ranking": list(self._model_ranking),
             "candidates": list(self._candidates),
             "chosen": self._chosen,
             "deck_id": self._deck_id,
@@ -675,16 +720,20 @@ class ForgeSession:
                 or not isinstance(reply.get("plans"), list)):
             self._thought(MODEL_FAILED)
             return backbones, {}, False, None
-        by_id = {bone.id: bone for bone in backbones}
+        # The audit keeps what the model wrote, so a ranking that names no plan shows.
+        self._model_ranking = [_text(_ref_text(item) or json.dumps(item, default=str),
+                                     NAME_LIMIT) for item in reply["ranking"]][:MAX_BACKBONES]
         plans = {}  # type: Dict[str, dict]
         for item in reply["plans"]:
-            bone = by_id.get(_key(item.get("candidate_id"))) if isinstance(item, dict) else None
+            if not isinstance(item, dict):
+                continue
+            bone = find_bone(item.get("candidate_id"), backbones)
             if bone is not None and bone.id not in plans:
                 plans[bone.id] = self._plan(item, bone)
         ranked = rank_by(backbones, reply["ranking"])
-        if any(bone.id == _key(i) for bone in backbones for i in _list(reply["ranking"])):
+        if any(find_bone(item, backbones) is not None for item in reply["ranking"]):
             self._ranked_by = "model"
-        question = self._model_question(reply.get("question"), by_id, ranked[0])
+        question = self._model_question(reply.get("question"), backbones, ranked[0])
         return ranked, plans, reply.get("close_call") is True, question
 
     def _in_colors(self, name, bone: Backbone) -> Optional[OwnedCard]:
@@ -722,7 +771,7 @@ class ForgeSession:
                 "playstyle": playstyle if playstyle in PLAYSTYLES else "",
                 "key_interactions": interactions}
 
-    def _model_question(self, raw, by_id: Dict[str, Backbone],
+    def _model_question(self, raw, backbones: List[Backbone],
                         best: Backbone) -> Optional[dict]:
         """Validate the model's question.
 
@@ -740,7 +789,7 @@ class ForgeSession:
             options.append({
                 "label": _text(item.get("label"), NAME_LIMIT),
                 "description": _text(item.get("description")),
-                "backbone": by_id.get(_key(item.get("candidate_id"))),
+                "backbone": find_bone(item.get("candidate_id"), backbones),
                 "prefer_names": [n for n in _list(item.get("prefer_cards")) if _key(n)],
             })
         if len(options) < 2:
