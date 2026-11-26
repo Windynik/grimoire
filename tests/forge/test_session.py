@@ -9,8 +9,8 @@ from backend.forge.cards import hydrate
 from backend.forge.graph import Backbone
 from backend.forge.llm import BACKBONE_SCHEMA, REASONS_SCHEMA, SWAP_SCHEMA
 from backend.forge.session import (
-    ENGINE_ONLY, MODEL_FAILED, ForgeManager, ForgeParams, ForgeSession, find_bone, wish_colors,
-    wish_names, wish_tribes,
+    ENGINE_ONLY, MODEL_FAILED, ForgeManager, ForgeParams, ForgeSession, WishIntent, find_bone,
+    wish_colors, wish_intent, wish_names, wish_tribes,
 )
 from tests.forge.conftest import make_pool, make_record
 
@@ -1227,6 +1227,28 @@ async def test_a_model_ranking_by_plan_name_is_used(tmp_path):
     run = audit(tmp_path, session)
     assert run["chosen"]["ranked_by"] == "model"
     assert run["model_ranking"] == ["Blink & Lifegain", "Life Giver 0"]
+
+
+# ---- plan, role, style and mythic words of a wish --------------------------
+
+def test_wish_intent_reads_plan_role_style_and_mythic_words():
+    mill = wish_intent("I want a black an red mill deck, with 1 mythic atleast")
+    assert mill.plans == frozenset({"graveyard"}) and mill.mythics == 1
+    ramp = wish_intent("I want a green an red , with 1 mythic atleast, nice fun deck\n"
+                       "I want ramp from green with nice creatures on red maybe?")
+    assert ramp.roles == ("ramp",) and ramp.creatures and ramp.mythics == 1
+    assert ramp.plans == frozenset() and ramp.playstyle is None
+    styled = wish_intent("An aggro tokens deck with removal and card draw")
+    assert styled.playstyle == "aggro" and styled.plans == frozenset({"tokens"})
+    assert styled.roles == ("removal", "draw")
+    assert wish_intent("at least two mythics").mythics == 2
+    assert wish_intent("a mythic dragon").mythics == 1
+    assert wish_intent("no ramp, not control, no mythics, without tokens") == WishIntent()
+    plain = wish_intent("artifact removal and creature removal")
+    assert plain.plans == frozenset() and not plain.creatures and plain.roles == ("removal",)
+    assert wish_intent("") == WishIntent()
+    assert wish_intent("a +1/+1 counters deck").plans == frozenset({"counters"})
+    assert wish_intent("blue with counters").plans == frozenset()  # maybe counterspells
 
 
 @pytest.mark.asyncio

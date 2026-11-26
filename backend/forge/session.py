@@ -74,6 +74,54 @@ COLOR_WORDS = {
     "abzan": "WBG", "jeskai": "URW", "sultai": "BGU", "mardu": "RWB", "temur": "GUR",
 }
 COLOR_PATTERN = re.compile(r"(?<!\w)(" + "|".join(COLOR_WORDS) + r")(?!\w)", re.IGNORECASE)
+# Words of a wish that ask for a plan. Each names one playbook hook. Plural
+# forms only where the singular is also a card type ("artifact removal").
+PLAN_WORDS = {
+    "tokens": ("tokens", "go wide", "go-wide"),
+    "death": ("aristocrats", "sacrifice"),
+    "lifegain": ("lifegain", "life gain", "gain life", "lifelink"),
+    # Bare "counters" can mean counterspells, so it asks for no plan.
+    "counters": ("+1/+1 counters", "+1/+1"),
+    "enchantments": ("enchantments", "enchantress"),
+    "spells": ("spellslinger", "spells matter", "instants and sorceries", "prowess"),
+    "graveyard": ("graveyard", "mill", "milling", "self-mill", "reanimator", "reanimate",
+                  "dredge"),
+    "artifacts": ("artifacts",),
+    "landfall": ("landfall", "lands matter"),
+    "blink": ("blink", "flicker"),
+    "voltron": ("voltron", "equipment", "auras"),
+}
+# Words of a wish that ask for more cards of a role (playbook "roles").
+ROLE_WORDS = {
+    "ramp": ("ramp", "ramping", "mana rocks", "mana dorks", "mana acceleration"),
+    "removal": ("removal", "kill spells"),
+    "draw": ("card draw", "draw", "card advantage"),
+    "counterspell": ("counterspells", "counterspell", "counter magic"),
+    "boardwipe": ("board wipes", "board wipe", "wipes", "sweepers", "wraths"),
+    "tutor": ("tutors",),
+}
+PLAYSTYLE_WORDS = {"aggro": ("aggro", "aggressive"), "midrange": ("midrange",),
+                   "control": ("control",), "combo": ("combo",), "tempo": ("tempo",)}
+# "creature removal" asks for removal, so only the plural asks for creatures.
+CREATURE_WORDS = ("creatures", "creature-heavy", "creature heavy")
+NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                "six": 6, "seven": 7, "eight": 8}
+MAX_MYTHICS = 8
+MYTHIC_PATTERN = re.compile(r"(?<!\w)(?:(\d+|" + "|".join(NUMBER_WORDS) + r")\s+)?mythics?"
+                            r"(?:\s+rares?)?(?!\w)", re.IGNORECASE)
+
+
+def _phrases(words) -> "re.Pattern":
+    """Return a pattern that finds any of the phrases as whole words, longest first."""
+    ordered = sorted(words, key=len, reverse=True)
+    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in ordered) + r")(?!\w)",
+                      re.IGNORECASE)
+
+
+PLAN_PATTERNS = {hook: _phrases(words) for hook, words in PLAN_WORDS.items()}
+ROLE_PATTERNS = {role: _phrases(words) for role, words in ROLE_WORDS.items()}
+PLAYSTYLE_PATTERNS = {style: _phrases(words) for style, words in PLAYSTYLE_WORDS.items()}
+CREATURE_PATTERN = _phrases(CREATURE_WORDS)
 NO_STATS = CallStats(prompt_tokens=0, prompt_seconds=0.0, output_tokens=0, output_seconds=0.0)
 # First guesses of the prompt tokens per model call; each is replaced by the
 # real prompt size just before the call.
@@ -243,6 +291,58 @@ def wish_tribes(wish: str, cards: List[OwnedCard],
     return found
 
 
+@dataclass(frozen=True)
+class WishIntent:
+    """What a wish asks for, other than colors, creature types and card names.
+
+    plans: playbook hooks ("graveyard" for "mill"). roles: playbook roles in
+    the order of the wish ("ramp"). playstyle: one of PLAYSTYLES, or None.
+    creatures: the wish asks for creatures. mythics: the smallest number of
+    mythic cards the deck must have.
+    """
+
+    plans: FrozenSet[str] = frozenset()
+    roles: Tuple[str, ...] = ()
+    playstyle: Optional[str] = None
+    creatures: bool = False
+    mythics: int = 0
+
+
+def _first(pattern: "re.Pattern", text: str) -> Optional[int]:
+    """Return where the pattern first matches outside a negated clause, or None."""
+    for match in pattern.finditer(text):
+        if not _negated(text, match.start()):
+            return match.start()
+    return None
+
+
+def wish_intent(wish: str) -> WishIntent:
+    """Return the plan, role, playstyle, creature and mythic words of a wish.
+
+    Each word counts as a whole word and not in a negated clause ("no
+    ramp"). Roles keep the order of the wish. The first playstyle wins. A
+    number before "mythic" ("1 mythic", "two mythics") sets how many; no
+    number means one.
+    """
+    text = wish or ""
+    plans = frozenset(hook for hook, pattern in PLAN_PATTERNS.items()
+                      if _first(pattern, text) is not None)
+    roles = sorted((at, role) for role, pattern in ROLE_PATTERNS.items()
+                   for at in [_first(pattern, text)] if at is not None)
+    styles = sorted((at, style) for style, pattern in PLAYSTYLE_PATTERNS.items()
+                    for at in [_first(pattern, text)] if at is not None)
+    mythics = 0
+    for match in MYTHIC_PATTERN.finditer(text):
+        if _negated(text, match.start()):
+            continue
+        word = (match.group(1) or "1").lower()
+        count = int(word) if word.isdigit() else NUMBER_WORDS[word]
+        mythics = max(mythics, min(count, MAX_MYTHICS))
+    return WishIntent(plans=plans, roles=tuple(role for _, role in roles),
+                      playstyle=styles[0][1] if styles else None,
+                      creatures=_first(CREATURE_PATTERN, text) is not None, mythics=mythics)
+
+
 def color_names(colors: FrozenSet[str]) -> str:
     """Return the color names in WUBRG order, such as "black and red"."""
     names = [name for name, code in COLOR_WORDS.items() if len(code) == 1 and code in colors]
@@ -342,6 +442,7 @@ class ForgeSession:
         self.runs_dir = runs_dir(deck_store.storage_dir) if deck_store is not None else None
         self.model_calls = []  # type: List[dict]
         self._wish_tribes = set()  # type: Set[str]
+        self._wish = WishIntent()
         self._candidates = []  # type: List[dict]
         self._chosen = None  # type: Optional[dict]
         self._ranked_by = "engine"
@@ -390,6 +491,9 @@ class ForgeSession:
             "state": self.state,
             "params": asdict(self.params),
             "wish_tribes": sorted(self._wish_tribes),
+            "wish": {"plans": sorted(self._wish.plans), "roles": list(self._wish.roles),
+                     "playstyle": self._wish.playstyle, "creatures": self._wish.creatures,
+                     "mythics": self._wish.mythics},
             "model": self.model.model if self.model is not None else None,
             "model_calls": list(self.model_calls),
             "model_ranking": list(self._model_ranking),
@@ -536,6 +640,7 @@ class ForgeSession:
         cards = hydrate(self.collection, self.index, fmt)
         owned = [card for card in cards if card.owned > 0]
         self._wish_tribes = wish_tribes(self.params.wish, owned, self.playbook.tribal_plurals)
+        self._wish = wish_intent(self.params.wish)
         self._wish_colors = wish_colors(self.params.wish, wish_names(self.params.wish, owned))
         tag_cards(cards, self.playbook, extra_tribes=self._wish_tribes)
         return cards
